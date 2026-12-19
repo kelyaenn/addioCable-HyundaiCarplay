@@ -1,0 +1,20 @@
+[Unit]
+Description=owner-menu: cluster compass filter (libhudshim) before micommanager starts
+# Opt-in only: installed by a deploy with the hudshim-on stick marker, removed by hudshim-off,
+# by any deploy without the marker, and by uninstall. Ordering only (no Requires= on micom): if this
+# unit fails or is skipped, micommanager simply starts stock.
+DefaultDependencies=no
+RequiresMountsFor=/rw_data
+After=rw_data.mount
+Before=dbus-com.lge.car.micom.service
+ConditionPathExists=/rw_data/om/iap2/hudshim_on
+ConditionPathExists=/rw_data/om/mm/libhudshim.so
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=10
+ExecStart=/bin/sh /rw_data/om/iap2/iap2_bridge.sh hudshimearly
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-19 (Cluster compass filter: zero-restart early load, opt-in — pending car test)
+
+- **Cause car-verified on IONIQ 6 (2026-12-18):** during CarPlay TBT the built-in AppNavi keeps writing,
+  through `micommanager_userspace` (DLT `MANG/MMUS` "WRITE Data"), `0x4CC 08 00 00 <heading>` on every
+  heading change (compass on the cluster, mostly in roundabouts), its own approach countdown on `0x640`
+  and lane TP `0x680/0x681` (lane popups, distance jumping between CarPlay's and its own). All ids are in
+  `libhudshim.so`'s lists; the unit's `libdlt.so.2.17.0` matches `HUDSHIM_DLT_SHA`.
+- **Why the in-unit load could not work:** `dbus-com.lge.car.micom.service` starts (~5.6 s) before
+  `om-iap2-boot.service` (~7.2 s, ordered after smack).
+- **New `om-hudshim-early.service`** (`DefaultDependencies=no`, `After=rw_data.mount`,
+  `Before=dbus-com.lge.car.micom.service`, ordering only): runs `iap2_bridge.sh hudshimearly`, which
+  sha-checks the staged files and binds the shim over libdlt so micommanager maps it on its own first
+  start; a waiter removes the bind right after. Nothing is restarted. Log: `/rw_data/om/iap2-hudshim.log`.
+- Installed only by a deploy with the `hudshim-on` stick marker (stages `/rw_data/om/mm`); removed by
+  `hudshim-off`, by any deploy without the marker, and by every uninstall path.
+
 ## 2026-12-12 (Hotfix: disable `libhudshim.so` by default)
 
 - **Boot hotfix (`templates/iap2_bridge.sh.in`):**

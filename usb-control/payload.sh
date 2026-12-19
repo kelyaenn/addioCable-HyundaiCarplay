@@ -5,6 +5,8 @@
 #
 # Key markers (empty files at the stick root; renamed to <marker>.done after running):
 #   deploy         preflight gate -> install bundle + boot unit + autostart -> reboot
+#   hudshim-on     with deploy: cluster compass filter loaded before micommanager (opt-in)
+#   hudshim-off    remove the cluster compass filter (stock from the next boot, no reboot)
 #   uninstall      (or uninstall.txt) remove boot unit, autostart, bundle & logs -> reboot to stock
 #   disable-ap     remove autostart -> reboot to stock (home Wi-Fi + SSH)
 #   enable-ap      enable autostart + reset trial -> reboot to wireless CarPlay AP
@@ -61,6 +63,8 @@ if [ -n "$UNINST_MARK" ]; then
 	mount -o remount,rw / 2>/dev/null || true
 	rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
 	rm -f /etc/systemd/system/om-iap2-boot.service
+	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service
+	rm -f /etc/systemd/system/om-hudshim-early.service
 	systemctl daemon-reload 2>/dev/null || true
 	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
 	umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
@@ -438,11 +442,44 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		chsmack -a '_' /rw_data/om/iap2/autostart /rw_data/om/iap2/boot.trial 2>/dev/null || true
 		log "boot unit installed + autostart on (trial 0)"
 	fi
+	# cluster compass filter: unit om-hudshim-early.service runs before micommanager (opt-in)
+	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
+	if [ -f "$usb_root/hudshim-on" ] && [ -f "$usb_root/iap2/om-hudshim-early.service" ] && [ -f /rw_data/om/iap2/libhudshim.so ]; then
+		grep -q ' /usr/lib/libdlt.so.2.17.0 ' /proc/mounts 2>/dev/null && umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null
+		mount -o remount,rw / 2>/dev/null || true
+		if mkdir -p /rw_data/om/mm && cp /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
+		   cp /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
+		   cp "$usb_root/iap2/om-hudshim-early.service" /etc/systemd/system/om-hudshim-early.service && \
+		   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
+			chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
+			chsmack -a '_' /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so /etc/systemd/system/om-hudshim-early.service 2>/dev/null || true
+			: > /rw_data/om/iap2/hudshim_on; echo 0 > /rw_data/om/iap2/hudshim.trial
+			chsmack -a '_' /rw_data/om/iap2/hudshim_on /rw_data/om/iap2/hudshim.trial 2>/dev/null || true
+			mv "$usb_root/hudshim-on" "$usb_root/hudshim-on.done" 2>/dev/null
+			log "deploy: cluster compass filter ON - om-hudshim-early.service installed (loads before micommanager at the next boot)"
+		else
+			rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
+			log "deploy: cluster compass filter staging FAILED - left off"
+		fi
+	elif [ -f "$usb_root/hudshim-on" ]; then
+		log "deploy: hudshim-on ignored (no om-hudshim-early.service or libhudshim.so in this bundle)"
+	fi
+	systemctl daemon-reload 2>/dev/null || true
 	mv "$usb_root/deploy" "$usb_root/deploy.done" 2>/dev/null
 	: > "$usb_root/collect"
 	log "deploy done - rebooting (collect armed for next insert)"
 	reboot_hu
 	exit 0
+fi
+
+# ---- Cluster compass filter off (no reboot; stock micommanager from the next boot) ---------
+if [ -f "$usb_root/hudshim-off" ]; then
+	mount -o remount,rw / 2>/dev/null || true
+	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
+	systemctl daemon-reload 2>/dev/null || true
+	rm -f /rw_data/om/iap2/hudshim_on
+	mv "$usb_root/hudshim-off" "$usb_root/hudshim-off.done" 2>/dev/null
+	log "hudshim-off: om-hudshim-early.service removed - stock micommanager from the next boot"
 fi
 
 # ---- Rebooting mode toggles ----------------------------------------------------------------

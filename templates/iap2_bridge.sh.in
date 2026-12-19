@@ -866,6 +866,53 @@ hudshim_up(){
   L "hudshim: runtime micommanager restart disabled to avoid systemd Requires= cascade (early-boot mechanism required)"
   return 0
 }
+# Early load (unit om-hudshim-early.service, installed only by a deploy with the hudshim-on
+# marker): runs before dbus-com.lge.car.micom.service, so micommanager_userspace maps the shim on its
+# own first start - nothing is restarted. The deploy staged $(dirname $HUDSHIM_REAL) (genuine libdlt
+# copy + shim); every file is sha-checked here first. A background waiter removes the bind as soon as
+# micommanager has mapped the shim (or after 60 s): processes starting inside that short window only
+# get a pass-through write(). Log: $OM/iap2-hudshim.log (the boot log is truncated later in boot).
+hudshim_early(){
+  [ -n "${HUDSHIM_SHA:-}" ] || { L "hudshim early: this build has no libhudshim - nothing to do"; return 0; }
+  [ -f "$OM/iap2/hudshim_on" ] || { L "hudshim early: off (no $OM/iap2/hudshim_on)"; return 0; }
+  [ -f "$OM/iap2/nohudshim" ] && { L "hudshim early: off ($OM/iap2/nohudshim)"; return 0; }
+  p=$(mm_pid)
+  [ -z "$p" ] || { L "hudshim early: micommanager_userspace already running (pid $p) - too late, left stock"; return 0; }
+  # auto-recovery: bootrun resets this to 0 once the unit fully came up (vbtd + AP, i.e. micom and the
+  # launcher are fine); after 2 boots that did not, start micommanager stock
+  ht=$(cat "$OM/iap2/hudshim.trial" 2>/dev/null); case "$ht" in ''|*[!0-9]*) ht=0;; esac
+  if [ "$ht" -ge 2 ]; then
+    L "hudshim early: the last $ht boots with the filter did not fully come up - left stock (a deploy with hudshim-on re-arms it)"
+    return 0
+  fi
+  echo $((ht+1)) > "$OM/iap2/hudshim.trial"; sync 2>/dev/null
+  MM=$(dirname "$HUDSHIM_REAL")
+  grep -q " $DLT " /proc/mounts 2>/dev/null && unbind_dlt
+  s1=$(sha "$DLT"); s2=$(sha "$HUDSHIM_REAL"); s3=$(sha "$MM/libhudshim.so")
+  if [ "$s1" != "$HUDSHIM_DLT_SHA" ] || [ "$s2" != "$HUDSHIM_DLT_SHA" ] || [ "$s3" != "$HUDSHIM_SHA" ]; then
+    L "hudshim early: sha check failed (libdlt ${s1:-none}, copy ${s2:-none}, shim ${s3:-none}) - left stock"
+    return 0
+  fi
+  mkdir -p "$R"; chmod 777 "$R"; chsmack -a '*' "$R" 2>/dev/null
+  rm -f "$R/hudshim.off"; : >> "$HUDSHIMLOG"; chmod 666 "$HUDSHIMLOG"; chsmack -a '*' "$HUDSHIMLOG" 2>/dev/null
+  mount --bind "$MM/libhudshim.so" "$DLT" 2>>"$LOG" || { L "hudshim early: bind FAILED - left stock"; return 0; }
+  setsid sh "$0" hudshimwait < /dev/null > /dev/null 2>&1 &
+  L "hudshim early: shim bound over $DLT before micommanager starts (waiter pid $!)"
+}
+hudshim_wait(){
+  i=0; seen=0; ok=""
+  while [ $i -lt 240 ]; do
+    p=$(mm_pid)
+    if [ -n "$p" ]; then
+      grep -q "$HUDSHIM_REAL" "/proc/$p/maps" 2>/dev/null && { ok=$p; break; }
+      seen=$((seen+1)); [ $seen -ge 40 ] && break   # 10 s after it appeared without the shim
+    fi
+    sleep 0.25; i=$((i+1))
+  done
+  unbind_dlt
+  if [ -n "$ok" ]; then L "hudshim early: ON - micommanager_userspace pid $ok mapped the shim (bind removed, nothing restarted)"
+  else L "hudshim early: micommanager_userspace (pid '$(mm_pid)') did not map the shim in time - bind removed, stock"; fi
+}
 hudshim_summary(){
   R_ "===== cluster TBT filter (micommanager + libhudshim.so) ====="
   R_ "  micommanager pid $(mm_pid || true)  loaded=$(hudshim_loaded && echo yes || echo no)  off=$(hudshim_off_reason)  killswitch=$([ -f "$R/hudshim.off" ] && echo SET || echo clear)"
@@ -1082,7 +1129,7 @@ MODE=on
 case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
 [ -n "${1:-}" ] && MODE=$1
 LOG=$OM/iap2-bridge-$MODE.log     # one log per mode, so `off` never overwrites the status capture
-case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
+case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
 
 # extra iap2bt settings for the runtime config (persistent or stick), e.g. hud_tty=/dev/ttyS1
 append_extra_boot(){
@@ -1186,6 +1233,12 @@ chanmon)
   ;;
 dltkeeper)
   dlt_keeper; exit 0
+  ;;
+hudshimearly)   # unit om-hudshim-early.service, before micommanager starts - must stay quick
+  UP=1; LOG=$OM/iap2-hudshim.log; : > "$LOG"; hudshim_early; sync 2>/dev/null; exit 0
+  ;;
+hudshimwait)
+  UP=1; LOG=$OM/iap2-hudshim.log; hudshim_wait; sync 2>/dev/null; exit 0
   ;;
 wired)   # wired-CarPlay baseline: the shim only logs (kill switch set once it is loaded) + live DLT.
   # Run it, then plug the phone in by USB: the session SETUPs / audio streams of a session whose
@@ -1293,6 +1346,7 @@ connect_early=30"
   if boot_check; then
     echo 0 > "$TRIAL"
     L "came up: start at boot OK (trial reset)"
+    [ -f "$OM/iap2/hudshim.trial" ] && echo 0 > "$OM/iap2/hudshim.trial"
     hudshim_up
     lane_send
     ap_on_air && { sed '/^connect_early=/d; /^connect_after_bt=/d' "$CONF" > "$CONF.save" && mv "$CONF.save" "$CONF"; boot_cache_save; }
@@ -1439,6 +1493,8 @@ uninstall)
   mount -o remount,rw / 2>/dev/null || true
   rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
   rm -f /etc/systemd/system/om-iap2-boot.service
+  rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service
+  rm -f /etc/systemd/system/om-hudshim-early.service
   systemctl daemon-reload 2>/dev/null || true
   rm -rf "$OM/iap2" "$OM/a" "$OM/b" "$OM/mm" "$OM/audio" "$R"
   rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM"/iap2-*.log
